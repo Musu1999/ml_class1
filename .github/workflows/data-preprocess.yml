@@ -1,0 +1,263 @@
+name: 1. Data Preprocessing (SageMaker)
+
+on:
+  # Manual trigger
+  workflow_dispatch:
+
+  # Auto-trigger after data download completes
+  workflow_run:
+    workflows: ["Download Data to S3"]
+    types:
+      - completed
+
+  # Trigger on code changes
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/data/data_preprocess.py'
+
+env:
+  AWS_REGION: ap-south-1
+  S3_BUCKET: term3-mousumi # CHANGE THIS
+  PROJECT_NAME: heart-disease
+  SAGEMAKER_ROLE: arn:aws:iam::251198450921:role/SageMakerStudentExecutionRole  # CHANGE THIS
+
+jobs:
+  preprocess-data:
+    name: Run Data Preprocessing on SageMaker
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    outputs:
+      job-name: ${{ steps.start-job.outputs.job_name }}
+      timestamp: ${{ steps.timestamp.outputs.timestamp }}
+
+    steps:
+      # ================================================================
+      # Step 1: Checkout code
+      # ================================================================
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      # ================================================================
+      # Step 2: Get timestamp
+      # ================================================================
+      - name: Generate timestamp
+        id: timestamp
+        run: |
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          echo "timestamp=$TIMESTAMP" >> $GITHUB_OUTPUT
+          echo "Generated timestamp: $TIMESTAMP"
+
+      # ================================================================
+      # Step 3: Setup Python
+      # ================================================================
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      # ================================================================
+      # Step 4: Install dependencies
+      # ================================================================
+      - name: Install dependencies
+        run: |
+          pip install boto3 sagemaker
+
+      # ================================================================
+      # Step 5: Configure AWS credentials
+      # ================================================================
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ================================================================
+      # Step 6: Upload preprocessing script to S3
+      # ================================================================
+      - name: Upload script to S3
+        run: |
+          echo "Uploading preprocessing script to S3..."
+          
+          aws s3 cp src/data/data_preprocess.py \
+            s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/code/data_preprocess.py
+          
+          echo " Script uploaded"
+
+      # ================================================================
+      # Step 7: Create and start SageMaker Processing Job
+      # ================================================================
+      - name: Start SageMaker Processing Job
+        id: start-job
+        run: |
+          python - <<'EOF'
+          import boto3
+          import json
+          import os
+          
+          # Configuration
+          timestamp = "${{ steps.timestamp.outputs.timestamp }}"
+          job_name = f"heart-disease-preprocess-{timestamp}"
+          
+          # Create SageMaker client
+          sagemaker = boto3.client('sagemaker', region_name='${{ env.AWS_REGION }}')
+          
+          # Define processing job
+          response = sagemaker.create_processing_job(
+              ProcessingJobName=job_name,
+              RoleArn='${{ env.SAGEMAKER_ROLE }}',
+              ProcessingInputs=[
+                  {
+                      'InputName': 'code',
+                      'S3Input': {
+                          'S3Uri': 's3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/code/',
+                          'LocalPath': '/opt/ml/processing/input/code',
+                          'S3DataType': 'S3Prefix',
+                          'S3InputMode': 'File'
+                      }
+                  }
+              ],
+              ProcessingOutputConfig={
+                  'Outputs': [
+                      {
+                          'OutputName': 'processed_data',
+                          'S3Output': {
+                              'S3Uri': 's3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/',
+                              'LocalPath': '/opt/ml/processing/output',
+                              'S3UploadMode': 'EndOfJob'
+                          }
+                      }
+                  ]
+              },
+              ProcessingResources={
+                  'ClusterConfig': {
+                      'InstanceCount': 1,
+                      'InstanceType': 'ml.t3.medium',
+                      'VolumeSizeInGB': 10
+                  }
+              },
+              AppSpecification={
+                  'ImageUri': '763104351884.dkr.ecr.ap-south-1.amazonaws.com/pytorch-training:2.0.0-cpu-py310',
+                  'ContainerEntrypoint': [
+                      'python3',
+                      '/opt/ml/processing/input/code/data_preprocess.py',
+                      '--bucket', '${{ env.S3_BUCKET }}',
+                      '--prefix', '${{ env.PROJECT_NAME }}',
+                      '--output-path', '/opt/ml/processing/output'
+                  ]
+              },
+              StoppingCondition={
+                  'MaxRuntimeInSeconds': 3600
+              },
+              Tags=[
+                  {'Key': 'Project', 'Value': 'HeartDisease'},
+                  {'Key': 'Stage', 'Value': 'Preprocessing'},
+                  {'Key': 'Timestamp', 'Value': timestamp}
+              ]
+          )
+          
+          print(f" SageMaker Processing Job started: {job_name}")
+          print(f"  Status: {response['ProcessingJobArn']}")
+          
+          # Set output
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"job_name={job_name}\n")
+          
+          EOF
+
+      # ================================================================
+      # Step 8: Wait for job completion
+      # ================================================================
+      - name: Wait for Processing Job
+        run: |
+          python - <<'EOF'
+          import boto3
+          import time
+          
+          job_name = "${{ steps.start-job.outputs.job_name }}"
+          
+          sagemaker = boto3.client('sagemaker', region_name='${{ env.AWS_REGION }}')
+          
+          print(f"Waiting for job: {job_name}")
+          print("This may take 5-10 minutes...")
+          
+          while True:
+              response = sagemaker.describe_processing_job(
+                  ProcessingJobName=job_name
+              )
+              
+              status = response['ProcessingJobStatus']
+              print(f"  Status: {status}")
+              
+              if status == 'Completed':
+                  print("\n✓ Processing job completed successfully!")
+                  break
+              elif status in ['Failed', 'Stopped']:
+                  failure_reason = response.get('FailureReason', 'Unknown')
+                  print(f"\n Processing job failed: {failure_reason}")
+                  exit(1)
+              
+              time.sleep(30)  # Check every 30 seconds
+          
+          EOF
+
+      # ================================================================
+      # Step 9: Verify outputs in S3
+      # ================================================================
+      - name: Verify processed data
+        run: |
+          echo "Verifying processed data in S3..."
+          
+          # List processed data files
+          aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/ \
+            --recursive \
+            --human-readable
+          
+          # Count NPZ files
+          NPZ_COUNT=$(aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/ \
+            --recursive | grep -c ".npz" || true)
+          
+          echo "Found $NPZ_COUNT .npz file(s)"
+          
+          if [ $NPZ_COUNT -lt 1 ]; then
+            echo "No processed data files found!"
+            exit 1
+          fi
+          
+          echo " Processed data verified"
+
+      # ================================================================
+      # Step 10: Create summary
+      # ================================================================
+      - name: Create summary
+        run: |
+          echo "## Data Preprocessing Complete ✓" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Job Details:**" >> $GITHUB_STEP_SUMMARY
+          echo "- Job Name: \`${{ steps.start-job.outputs.job_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Timestamp: \`${{ steps.timestamp.outputs.timestamp }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Instance: \`ml.t3.medium\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Region: \`${{ env.AWS_REGION }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Outputs:**" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/ --recursive >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Next Step:** Run model training" >> $GITHUB_STEP_SUMMARY
+
+      # ================================================================
+      # Step 11: Trigger training workflow (optional)
+      # ================================================================
+      - name: Trigger training workflow
+        if: success()
+        run: |
+          echo " Preprocessing complete!"
+          echo ""
+          echo "Next: Manually trigger '2. Model Training' workflow"
+          echo "Or it will auto-trigger if configured"

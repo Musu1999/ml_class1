@@ -1,0 +1,385 @@
+name: 2. Model Training (SageMaker)
+
+on:
+  # Manual trigger
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: 'Number of epochs'
+        required: false
+        default: '100'
+      batch_size:
+        description: 'Batch size'
+        required: false
+        default: '32'
+
+  # Auto-trigger after preprocessing completes
+  workflow_run:
+    workflows: ["1. Data Preprocessing (SageMaker)"]
+    types: [completed]
+
+  # Trigger on code changes
+  push:
+    branches:
+      - master
+    paths:
+      - 'src/model/model_train.py'
+
+env:
+  AWS_REGION: ap-south-1
+  S3_BUCKET: term3-mousumi  # CHANGE THIS
+  PROJECT_NAME: heart-disease
+  SAGEMAKER_ROLE: arn:aws:iam::251198450921:role/SageMakerStudentExecutionRole  # CHANGE THIS
+
+jobs:
+  train-model:
+    name: Train Model on SageMaker
+    runs-on: ubuntu-latest
+
+    # Only run if preprocessing succeeded (for auto-trigger)
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    outputs:
+      job-name: ${{ steps.start-training.outputs.job_name }}
+      model-s3-uri: ${{ steps.get-model.outputs.model_uri }}
+
+    steps:
+      # ================================================================
+      # Step 1: Checkout code
+      # ================================================================
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      # ================================================================
+      # Step 2: Generate timestamp
+      # ================================================================
+      - name: Generate timestamp
+        id: timestamp
+        run: |
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          echo "timestamp=$TIMESTAMP" >> $GITHUB_OUTPUT
+          echo "Generated timestamp: $TIMESTAMP"
+
+      # ================================================================
+      # Step 3: Setup Python
+      # ================================================================
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+
+      # ================================================================
+      # Step 4: Install dependencies
+      # ================================================================
+      - name: Install dependencies
+        run: pip install boto3 sagemaker
+
+      # ================================================================
+      # Step 5: Configure AWS credentials
+      # ================================================================
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ================================================================
+      # Step 6: Upload training script to S3
+      # ================================================================
+      - name: Upload script to S3
+        run: |
+          echo "Uploading training script to S3..."
+          # Create a simple train.py wrapper for SageMaker
+          cat > train.py <<'SCRIPT'
+          import sys
+          import os
+          sys.path.append('/opt/ml/code')
+          from model_train import *
+          SCRIPT
+          
+          cp src/model/model_train.py .
+          tar -cvzf sourcedir.tar.gz train.py model_train.py
+          
+          aws s3 cp sourcedir.tar.gz \
+            s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/code/sourcedir.tar.gz
+
+      # ================================================================
+      # Step 7: Verify processed data exists
+      # ================================================================
+      - name: Verify processed data
+        run: |
+          echo "Checking for processed data..."
+          
+          NPZ_COUNT=$(aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/ \
+            --recursive | grep -c ".npz" || true)
+          
+          if [ $NPZ_COUNT -lt 1 ]; then
+            echo " No processed data found! Run preprocessing first."
+            exit 1
+          fi
+          
+          echo " Found $NPZ_COUNT processed data file(s)"
+
+      # ================================================================
+      # Step 8: Start SageMaker Training Job
+      # ================================================================
+      - name: Start SageMaker Training Job
+        id: start-training
+        run: |
+          python - <<'EOF'
+          import boto3
+          import json
+          import os
+          
+          # Configuration
+          timestamp = "${{ steps.timestamp.outputs.timestamp }}"
+          job_name = f"heart-disease-training-{timestamp}"
+          
+          # Get hyperparameters (use inputs or defaults)
+          epochs = "${{ github.event.inputs.epochs || '5' }}"
+          batch_size = "${{ github.event.inputs.batch_size || '32' }}"
+          
+          # Create SageMaker client
+          sagemaker = boto3.client('sagemaker', region_name='${{ env.AWS_REGION }}')
+          
+          # Define training job
+          response = sagemaker.create_training_job(
+              TrainingJobName=job_name,
+              RoleArn='${{ env.SAGEMAKER_ROLE }}',
+              AlgorithmSpecification={
+                  'TrainingImage': '763104351884.dkr.ecr.ap-south-1.amazonaws.com/pytorch-training:2.0.0-gpu-py310',
+                  'TrainingInputMode': 'File',
+                  'EnableSageMakerMetricsTimeSeries': True
+              },
+              InputDataConfig=[
+                  {
+                      'ChannelName': 'training',
+                      'DataSource': {
+                          'S3DataSource': {
+                              'S3DataType': 'S3Prefix',
+                              'S3Uri': 's3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/',
+                              'S3DataDistributionType': 'FullyReplicated'
+                          }
+                      },
+                      'ContentType': 'application/x-npz'
+                  }
+              ],
+              OutputDataConfig={
+                  'S3OutputPath': 's3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/models/output/'
+              },
+              ResourceConfig={
+                  'InstanceType': 'ml.g4dn.xlarge',  # GPU instance
+                  'InstanceCount': 1,
+                  'VolumeSizeInGB': 10
+              },
+              EnableManagedSpotTraining=True,
+              StoppingCondition={
+                  'MaxRuntimeInSeconds': 7200,  # 2 hours max
+                  'MaxWaitTimeInSeconds': 14400
+              },
+              HyperParameters={
+                  'bucket': '${{ env.S3_BUCKET }}',
+                  'prefix': '${{ env.PROJECT_NAME }}',
+                  'epochs': epochs,
+                  'batch-size': batch_size,
+                  'learning-rate': '0.001',
+                  'weight-decay': '0.00001',
+                  'dropout-rate': '0.3',
+                  'early-stopping-patience': '15',
+                  'sagemaker_program': 'train.py',
+                  'sagemaker_submit_directory': f"s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/code/sourcedir.tar.gz"
+              },
+              Tags=[
+                  {'Key': 'Project', 'Value': 'HeartDisease'},
+                  {'Key': 'Stage', 'Value': 'Training'},
+                  {'Key': 'Timestamp', 'Value': timestamp}
+              ]
+          )
+          
+          print(f"  SageMaker Training Job started: {job_name}")
+          print(f"  ARN: {response['TrainingJobArn']}")
+          print(f"  Instance: ml.g4dn.xlarge (GPU)")
+          print(f"  Epochs: {epochs}")
+          
+          # Set output
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"job_name={job_name}\n")
+          
+          EOF
+
+      # ================================================================
+      # Step 9: Wait for training completion
+      # ================================================================
+      - name: Wait for Training Job
+        run: |
+          python - <<'EOF'
+          import boto3
+          import time
+          
+          job_name = "${{ steps.start-training.outputs.job_name }}"
+          
+          sagemaker = boto3.client('sagemaker', region_name='${{ env.AWS_REGION }}')
+          
+          print(f"Waiting for training job: {job_name}")
+          print("This may take 10-20 minutes...")
+          print("")
+          
+          last_status = None
+          start_time = time.time()
+          
+          while True:
+              response = sagemaker.describe_training_job(TrainingJobName=job_name)
+              status = response['TrainingJobStatus']
+              
+              # Show status updates
+              if status != last_status:
+                  elapsed = int(time.time() - start_time)
+                  print(f"[{elapsed}s] Status: {status}")
+                  
+                  if status == 'InProgress' and 'SecondaryStatus' in response:
+                      secondary_status = response['SecondaryStatus']
+                      print(f"        → {secondary_status}")
+                  
+                  last_status = status
+              
+              if status == 'Completed':
+                  elapsed = int(time.time() - start_time)
+                  print(f"\n Training completed in {elapsed}s ({elapsed/60:.1f} minutes)")
+                  
+                  # Show final metrics
+                  if 'FinalMetricDataList' in response:
+                      print("\nFinal Metrics:")
+                      for metric in response['FinalMetricDataList']:
+                          print(f"  {metric['MetricName']}: {metric['Value']}")
+                  
+                  break
+                  
+              elif status in ['Failed', 'Stopped']:
+                  failure_reason = response.get('FailureReason', 'Unknown')
+                  print(f"\n Training job failed: {failure_reason}")
+                  exit(1)
+              
+              time.sleep(30)  # Check every 30 seconds
+          
+          EOF
+
+      # ================================================================
+      # Step 10: Get model artifacts
+      # ================================================================
+      - name: Get model artifacts
+        id: get-model
+        run: |
+          python - <<'EOF'
+          import boto3
+          import os
+          
+          job_name = "${{ steps.start-training.outputs.job_name }}"
+          
+          sagemaker = boto3.client('sagemaker', region_name='${{ env.AWS_REGION }}')
+          
+          response = sagemaker.describe_training_job(
+              TrainingJobName=job_name
+          )
+          
+          model_uri = response['ModelArtifacts']['S3ModelArtifacts']
+          
+          print(f" Model saved to: {model_uri}")
+          
+          # Set output
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write(f"model_uri={model_uri}\n")
+          
+          EOF
+
+      # ================================================================
+      # Step 11: Verify model artifacts
+      # ================================================================
+      - name: Verify model artifacts
+        run: |
+          echo "Verifying model artifacts..."
+          
+          # List model output
+          aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/models/output/ \
+            --recursive \
+            --human-readable
+          
+          echo " Model artifacts verified"
+
+      # ================================================================
+      # Step 12: Download and inspect metrics (optional)
+      # ================================================================
+      - name: Download training metrics
+        run: |
+          echo "Downloading training metrics..."
+          
+          # Find the model.tar.gz
+          MODEL_TAR=$(aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/models/output/ \
+            --recursive | grep model.tar.gz | tail -1 | awk '{print $4}')
+          
+          if [ ! -z "$MODEL_TAR" ]; then
+            # Download and extract
+            aws s3 cp s3://${{ env.S3_BUCKET }}/$MODEL_TAR ./model.tar.gz
+            tar -xzf model.tar.gz
+            
+            # Show metrics if they exist
+            if [ -f metrics.json ]; then
+              echo ""
+              echo "Training Metrics:"
+              cat metrics.json | python -m json.tool
+            fi
+            
+            if [ -f training_history.json ]; then
+              echo ""
+              echo "Training History (last 5 epochs):"
+              cat training_history.json | python -c "
+          import json, sys
+          h = json.load(sys.stdin)
+          for i in range(max(0, len(h['train_loss'])-5), len(h['train_loss'])):
+              print(f\"Epoch {i+1}: Loss={h['train_loss'][i]:.4f}, Acc={h['train_acc'][i]:.4f}, Val Acc={h['val_acc'][i]:.4f}\")
+          "
+            fi
+          fi
+
+      # ================================================================
+      # Step 13: Create summary
+      # ================================================================
+      - name: Create summary
+        run: |
+          echo "## Model Training Complete ✓" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Job Details:**" >> $GITHUB_STEP_SUMMARY
+          echo "- Job Name: \`${{ steps.start-training.outputs.job_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Timestamp: \`${{ steps.timestamp.outputs.timestamp }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Instance: \`ml.g4dn.xlarge (GPU)\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Region: \`${{ env.AWS_REGION }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Model Location:**" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.get-model.outputs.model_uri }}" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Next Steps:**" >> $GITHUB_STEP_SUMMARY
+          echo "1. Review training metrics in CloudWatch" >> $GITHUB_STEP_SUMMARY
+          echo "2. Deploy model to endpoint (coming next)" >> $GITHUB_STEP_SUMMARY
+          echo "3. Run predictions" >> $GITHUB_STEP_SUMMARY
+
+      # ================================================================
+      # Step 14: Success message
+      # ================================================================
+      - name: Success
+        run: |
+          echo ""
+          echo "=========================================="
+          echo " TRAINING PIPELINE COMPLETE"
+          echo "=========================================="
+          echo ""
+          echo "Model trained and saved to S3!"
+          echo "Location: ${{ steps.get-model.outputs.model_uri }}"
+          echo ""
+          echo "View training job in AWS Console:"
+          echo "SageMaker → Training → Training jobs → ${{ steps.start-training.outputs.job_name }}"
+          echo ""
