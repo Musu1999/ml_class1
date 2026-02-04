@@ -1,0 +1,67 @@
+name: 3. Model Evaluation
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["2. Model Training (SageMaker)"]
+    types: [completed]
+
+env:
+  # Updated to use GitHub Variables
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  S3_BUCKET: ${{ vars.S3_BUCKET }}
+  PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+
+jobs:
+  evaluate-model:
+    name: Evaluate Model on Test Set
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch' }}
+    
+    permissions:
+      id-token: write
+      contents: read
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+      
+      - name: Install dependencies
+        run: |
+          pip install boto3 numpy torch scikit-learn matplotlib seaborn
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Run evaluation
+        run: |
+          python src/evaluation/model_evaluate.py \
+            --bucket ${{ env.S3_BUCKET }} \
+            --prefix ${{ env.PROJECT_NAME }} \
+            --output-path /tmp/evaluation
+      
+      - name: Download results
+        run: |
+          aws s3 cp s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/evaluation/evaluation_results.json ./
+          cat evaluation_results.json | python -m json.tool
+      
+      - name: Create summary
+        run: |
+          echo "## Model Evaluation Complete ✓" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Test Metrics:**" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`json" >> $GITHUB_STEP_SUMMARY
+          cat evaluation_results.json >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Visualizations:**" >> $GITHUB_STEP_SUMMARY
+          echo "- Confusion Matrix: s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/evaluation/confusion_matrix.png" >> $GITHUB_STEP_SUMMARY
+          echo "- ROC Curve: s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/evaluation/roc_curve.png" >> $GITHUB_STEP_SUMMARY

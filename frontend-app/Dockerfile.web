@@ -1,0 +1,17 @@
+FROM python:3.9-slim
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy the app script to the root
+COPY backend/app.py .
+
+# Copy the folders so they sit right next to app.py
+COPY frontend/templates/ ./templates/
+COPY frontend/static/ ./static/
+
+EXPOSE 5000
+
+CMD ["python", "app.py"]

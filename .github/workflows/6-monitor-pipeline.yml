@@ -1,0 +1,65 @@
+name: 5. Monitor Pipeline
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * *'
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  S3_BUCKET: ${{ vars.S3_BUCKET }}
+  PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+  ENDPOINT_NAME: ${{ vars.ENDPOINT_NAME }}
+
+jobs:
+  monitor:
+    name: Monitor Model Performance
+    runs-on: ubuntu-latest
+    
+    permissions:
+      id-token: write
+      contents: read
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+      
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.9'
+      
+      - name: Install dependencies
+        run: pip install boto3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Run monitoring
+        run: |
+          python src/monitoring/monitor_pipeline.py \
+            --endpoint-name ${{ env.ENDPOINT_NAME }} \
+            --bucket ${{ env.S3_BUCKET }} \
+            --prefix ${{ env.PROJECT_NAME }} \
+            --region ${{ env.AWS_REGION }} \
+            --drift-threshold 0.1
+      
+      - name: Check for retraining trigger
+        run: |
+          RETRAIN=$(aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/retraining/ | wc -l)
+          
+          if [ $RETRAIN -gt 0 ]; then
+            echo "Retraining triggered - check monitoring reports"
+          fi
+      
+      - name: Create summary
+        run: |
+          echo "## Pipeline Monitoring Complete ✓" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Endpoint:** \`${{ env.ENDPOINT_NAME }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Monitoring Report:**" >> $GITHUB_STEP_SUMMARY
+          echo "Check S3: s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/monitoring/" >> $GITHUB_STEP_SUMMARY

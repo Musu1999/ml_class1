@@ -1,0 +1,120 @@
+name: 7. Cleanup Resources
+
+on:
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  S3_BUCKET: ${{ vars.S3_BUCKET }}
+  PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+  ENDPOINT_NAME: ${{ vars.ENDPOINT_NAME }}
+
+jobs:
+  cleanup:
+    name: Delete SageMaker Resources
+    runs-on: ubuntu-latest
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Delete SageMaker Endpoint
+        run: |
+          python - <<'EOF'
+          import boto3
+          import botocore
+          
+          sagemaker = boto3.client('sagemaker', region_name='${{ env.AWS_REGION }}')
+          endpoint_name = '${{ env.ENDPOINT_NAME }}'
+          
+          # 1. Delete Endpoint
+          try:
+              sagemaker.delete_endpoint(EndpointName=endpoint_name)
+              print(f" Deleted Endpoint: {endpoint_name}")
+          except botocore.exceptions.ClientError as e:
+              if 'ResourceNotFound' in str(e):
+                  print(f"  Endpoint {endpoint_name} not found or already deleted")
+              else:
+                  print(f"  Error deleting endpoint: {e}")
+          
+          # 2. Delete Endpoint Configs
+          try:
+              configs = sagemaker.list_endpoint_configs(
+                  NameContains='heart-disease-config',
+                  MaxResults=100
+              )['EndpointConfigSummaries']
+              
+              for config in configs:
+                  try:
+                      sagemaker.delete_endpoint_config(
+                          EndpointConfigName=config['EndpointConfigName']
+                      )
+                      print(f"  Deleted Config: {config['EndpointConfigName']}")
+                  except Exception as e:
+                      print(f"  Error deleting config {config['EndpointConfigName']}: {e}")
+              
+              if not configs:
+                  print("  No endpoint configs found")
+          
+          except Exception as e:
+              print(f"  Error listing configs: {e}")
+          
+          # 3. Delete Models
+          try:
+              models = sagemaker.list_models(
+                  NameContains='heart-disease-model',
+                  MaxResults=100
+              )['Models']
+              
+              for model in models:
+                  try:
+                      sagemaker.delete_model(ModelName=model['ModelName'])
+                      print(f" Deleted Model: {model['ModelName']}")
+                  except Exception as e:
+                      print(f"  Error deleting model {model['ModelName']}: {e}")
+              
+              if not models:
+                  print("  No models found")
+          
+          except Exception as e:
+              print(f"  Error listing models: {e}")
+          
+          print("\nCleanup complete!")
+          EOF
+
+      - name: List S3 Resources (Optional - for review)
+        run: |
+          echo "S3 Resources remaining:"
+          echo ""
+          echo "Models:"
+          aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/models/output/ --recursive --human-readable | tail -5
+          echo ""
+          echo "Processed Data:"
+          aws s3 ls s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/data/processed/ --recursive --human-readable | tail -5
+          echo ""
+          echo "To delete S3 data, run:"
+          echo "aws s3 rm s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/ --recursive"
+
+      - name: Create summary
+        run: |
+          echo "## Cleanup Complete " >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Deleted:**" >> $GITHUB_STEP_SUMMARY
+          echo "- SageMaker Endpoint: \`${{ env.ENDPOINT_NAME }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- Endpoint Configurations" >> $GITHUB_STEP_SUMMARY
+          echo "- Model Artifacts" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Remaining (manual cleanup if needed):**" >> $GITHUB_STEP_SUMMARY
+          echo "- S3 Data: \`s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**To delete S3 data:**" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
+          echo "aws s3 rm s3://${{ env.S3_BUCKET }}/${{ env.PROJECT_NAME }}/ --recursive" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
